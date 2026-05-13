@@ -1,0 +1,210 @@
+trigger:
+  - main
+  - develop
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+  nodeVersion: '18.x'
+  environment: 'qa'  # Override per pipeline stage
+
+stages:
+  - stage: Setup
+    displayName: 'Setup and Dependencies'
+    jobs:
+      - job: Install
+        displayName: 'Install Dependencies'
+        steps:
+          - task: NodeTool@0
+            inputs:
+              versionSpec: $(nodeVersion)
+            displayName: 'Install Node.js'
+
+          - script: npm ci
+            displayName: 'Install npm dependencies'
+            continueOnError: false
+
+          - script: npm install -g playwright
+            displayName: 'Install Playwright browsers'
+            continueOnError: false
+
+          - script: npx playwright install --with-deps
+            displayName: 'Install Playwright system dependencies'
+            continueOnError: false
+
+  - stage: Lint
+    displayName: 'Code Quality'
+    dependsOn: Setup
+    condition: succeeded()
+    jobs:
+      - job: Lint
+        displayName: 'Run ESLint'
+        steps:
+          - task: NodeTool@0
+            inputs:
+              versionSpec: $(nodeVersion)
+
+          - script: npm ci
+            displayName: 'Install dependencies'
+
+          - script: npm run lint
+            displayName: 'Run ESLint'
+            continueOnError: true
+
+  - stage: TestQA
+    displayName: 'Test - QA Environment'
+    dependsOn: Setup
+    condition: succeeded()
+    jobs:
+      - job: RunTests
+        displayName: 'Run BDD Tests (Parallel - QA)'
+        strategy:
+          parallel: 4
+        steps:
+          - task: NodeTool@0
+            inputs:
+              versionSpec: $(nodeVersion)
+
+          - script: npm ci
+            displayName: 'Install dependencies'
+
+          - script: npm install -g playwright && npx playwright install --with-deps
+            displayName: 'Setup Playwright'
+
+          - script: ENVIRONMENT=qa npm run test:parallel
+            displayName: 'Run Smoke Tests (Parallel)'
+            displayName: 'Run E2E Tests in Parallel'
+            env:
+              ENVIRONMENT: qa
+              PARALLEL_EXECUTION: 'true'
+              WORKERS: 4
+
+          - script: npm run report
+            displayName: 'Generate HTML Report'
+            condition: always()
+
+          - task: PublishBuildArtifacts@1
+            displayName: 'Publish Test Results'
+            condition: always()
+            inputs:
+              pathToPublish: '$(System.DefaultWorkingDirectory)/test-results'
+              artifactName: 'test-results-qa'
+              publishLocation: 'Container'
+
+          - task: PublishBuildArtifacts@1
+            displayName: 'Publish HTML Report'
+            condition: always()
+            inputs:
+              pathToPublish: '$(System.DefaultWorkingDirectory)/cucumber-report'
+              artifactName: 'cucumber-report-qa'
+              publishLocation: 'Container'
+
+          - task: PublishTestResults@2
+            displayName: 'Publish to Azure DevOps'
+            condition: always()
+            inputs:
+              testResultsFormat: 'JUnit'
+              testResultsFiles: '**/test-results/**/*.xml'
+              mergeTestResults: true
+              testRunTitle: 'BDD Tests - QA'
+
+  - stage: TestUAT
+    displayName: 'Test - UAT Environment'
+    dependsOn: TestQA
+    condition: succeeded()
+    jobs:
+      - job: RunTests
+        displayName: 'Run BDD Tests (Parallel - UAT)'
+        strategy:
+          parallel: 4
+        steps:
+          - task: NodeTool@0
+            inputs:
+              versionSpec: $(nodeVersion)
+
+          - script: npm ci
+            displayName: 'Install dependencies'
+
+          - script: npm install -g playwright && npx playwright install --with-deps
+            displayName: 'Setup Playwright'
+
+          - script: ENVIRONMENT=uat npm run test:parallel
+            displayName: 'Run E2E Tests in Parallel - UAT'
+            env:
+              ENVIRONMENT: uat
+              PARALLEL_EXECUTION: 'true'
+              WORKERS: 4
+
+          - script: npm run report
+            displayName: 'Generate HTML Report'
+            condition: always()
+
+          - task: PublishBuildArtifacts@1
+            displayName: 'Publish Test Results'
+            condition: always()
+            inputs:
+              pathToPublish: '$(System.DefaultWorkingDirectory)/test-results'
+              artifactName: 'test-results-uat'
+              publishLocation: 'Container'
+
+          - task: PublishBuildArtifacts@1
+            displayName: 'Publish HTML Report'
+            condition: always()
+            inputs:
+              pathToPublish: '$(System.DefaultWorkingDirectory)/cucumber-report'
+              artifactName: 'cucumber-report-uat'
+              publishLocation: 'Container'
+
+  - stage: SmokeSuite
+    displayName: 'Smoke Suite'
+    dependsOn: Setup
+    condition: succeeded()
+    jobs:
+      - job: SmokeTests
+        displayName: 'Run Smoke Tests'
+        steps:
+          - task: NodeTool@0
+            inputs:
+              versionSpec: $(nodeVersion)
+
+          - script: npm ci
+            displayName: 'Install dependencies'
+
+          - script: npm install -g playwright && npx playwright install --with-deps
+            displayName: 'Setup Playwright'
+
+          - script: ENVIRONMENT=qa npm run test:smoke
+            displayName: 'Run Smoke Suite'
+            env:
+              ENVIRONMENT: qa
+
+          - task: PublishBuildArtifacts@1
+            displayName: 'Publish Smoke Test Results'
+            condition: always()
+            inputs:
+              pathToPublish: '$(System.DefaultWorkingDirectory)/test-results'
+              artifactName: 'smoke-test-results'
+              publishLocation: 'Container'
+
+  - stage: Report
+    displayName: 'Generate Reports'
+    dependsOn:
+      - TestQA
+      - TestUAT
+    condition: succeeded()
+    jobs:
+      - job: PublishReports
+        displayName: 'Publish Test Reports'
+        steps:
+          - task: DownloadBuildArtifacts@0
+            inputs:
+              artifactName: 'cucumber-report-qa'
+              downloadPath: '$(System.DefaultWorkingDirectory)'
+
+          - task: PublishBuildArtifacts@1
+            displayName: 'Final Consolidated Report'
+            inputs:
+              pathToPublish: '$(System.DefaultWorkingDirectory)/cucumber-report-qa'
+              artifactName: 'final-report'
+              publishLocation: 'Container'
